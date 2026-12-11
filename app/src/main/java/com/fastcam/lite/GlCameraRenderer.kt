@@ -27,11 +27,11 @@ enum class AspectMode(val label: String, val ratioPortrait: Float) {
 }
 
 /**
- * Pipeline OpenGL ES 3.0 thuần siêu nhẹ:
- * - Nhận frame Camera2 qua SurfaceTexture (GL_TEXTURE_EXTERNAL_OES).
- * - Áp dụng 3D LUT (.cube) bằng phần cứng GPU (GL_TEXTURE_3D + GL_LINEAR).
- * - Tự động center-crop theo tỷ lệ 3:4 hoặc 1:1 không làm méo hình.
- * - Xuất đồng thời ra SurfaceView (xem trước) và MediaRecorder Surface (quay phim có LUT).
+ * Pipeline OpenGL ES 3.0 thuần tối ưu hiệu năng và chống màn hình đen trên Xiaomi (Adreno/Mali):
+ * - Dùng 2 shader riêng: programPlain (không LUT - cực nhẹ) và programLut (3D LUT phần cứng).
+ * - Khởi tạo sẵn identity 3D texture 2x2x2 để tránh lỗi incomplete sampler3D trên Adreno.
+ * - Lưu pending preview surface để không bao giờ bị mất Surface khi initGl() chạy song song.
+ * - Giảm tối đa số lần gọi eglMakeCurrent mỗi frame để giữ 60fps mát máy.
  */
 class GlCameraRenderer(
     private val onCameraSurfaceReady: (Surface) -> Unit
@@ -52,28 +52,36 @@ class GlCameraRenderer(
             }
         """
 
-        private const val FRAGMENT_SHADER = """#version 300 es
+        // Shader siêu nhẹ khi không bật LUT
+        private const val FRAGMENT_SHADER_PLAIN = """#version 300 es
             #extension GL_OES_EGL_image_external_essl3 : require
             precision mediump float;
             uniform samplerExternalOES uCameraTex;
-            uniform mediump sampler3D uLutTex;
-            uniform int uHasLut;
-            uniform float uLutSize;
             in vec2 vTexCoord;
             out vec4 fragColor;
             void main() {
-                vec4 color = texture(uCameraTex, vTexCoord);
-                if (uHasLut == 1) {
-                    float scale = (uLutSize - 1.0) / uLutSize;
-                    float offset = 0.5 / uLutSize;
-                    vec3 coord = clamp(color.rgb, 0.0, 1.0) * scale + offset;
-                    color.rgb = texture(uLutTex, coord).rgb;
-                }
-                fragColor = vec4(color.rgb, 1.0);
+                fragColor = vec4(texture(uCameraTex, vTexCoord).rgb, 1.0);
             }
         """
 
-        // Fullscreen quad (x, y, u, v)
+        // Shader 3D LUT phần cứng
+        private const val FRAGMENT_SHADER_LUT = """#version 300 es
+            #extension GL_OES_EGL_image_external_essl3 : require
+            precision mediump float;
+            precision mediump sampler3D;
+            uniform samplerExternalOES uCameraTex;
+            uniform sampler3D uLutTex;
+            uniform float uLutScale;
+            uniform float uLutOffset;
+            in vec2 vTexCoord;
+            out vec4 fragColor;
+            void main() {
+                vec3 rgb = texture(uCameraTex, vTexCoord).rgb;
+                vec3 coord = clamp(rgb, 0.0, 1.0) * uLutScale + uLutOffset;
+                fragColor = vec4(texture(uLutTex, coord).rgb, 1.0);
+            }
+        """
+
         private val QUAD_VERTICES = floatArrayOf(
             -1f, -1f, 0f, 0f,
              1f, -1f, 1f, 0f,
@@ -91,19 +99,34 @@ class GlCameraRenderer(
     private var dummySurface: EGLSurface = EGL14.EGL_NO_SURFACE
     private var previewEglSurface: EGLSurface = EGL14.EGL_NO_SURFACE
     private var encoderEglSurface: EGLSurface = EGL14.EGL_NO_SURFACE
+    private var currentEglSurface: EGLSurface = EGL14.EGL_NO_SURFACE
 
-    private var program = 0
-    private var uTexMatrixLoc = -1
-    private var uCropScaleLoc = -1
-    private var uCameraTexLoc = -1
-    private var uLutTexLoc = -1
-    private var uHasLutLoc = -1
-    private var uLutSizeLoc = -1
+    // Shader Plain (không LUT)
+    private var programPlain = 0
+    private var plainTexMatrixLoc = -1
+    private var plainCropScaleLoc = -1
+    private var plainCameraTexLoc = -1
+
+    // Shader LUT
+    private var programLut = 0
+    private var lutTexMatrixLoc = -1
+    private var lutCropScaleLoc = -1
+    private var lutCameraTexLoc = -1
+    private var lutTexLoc = -1
+    private var lutScaleLoc = -1
+    private var lutOffsetLoc = -1
 
     private var cameraTexId = 0
     private var lutTexId = 0
     private var hasLut = false
-    private var lutSize = 0f
+    private var lutScale = 0f
+    private var lutOffset = 0f
+    private var pendingLut: LutData? = null
+    private var isGlInitialized = false
+
+    private var pendingPreviewSurface: Surface? = null
+    private var previewWidth = 0
+    private var previewHeight = 0
 
     private var surfaceTexture: SurfaceTexture? = null
     private var cameraInputSurface: Surface? = null
@@ -117,8 +140,6 @@ class GlCameraRenderer(
             position(0)
         }
 
-    private var previewWidth = 1080
-    private var previewHeight = 1440
     private var sourceBufferPortraitRatio = 3f / 4f
     private var targetAspectMode = AspectMode.RATIO_3_4
     private var encoderWidth = 1080
@@ -135,12 +156,11 @@ class GlCameraRenderer(
 
     fun setPreviewSurface(surface: Surface?, width: Int, height: Int) {
         glHandler?.post {
-            releasePreviewEglSurface()
+            pendingPreviewSurface = surface
             previewWidth = width
             previewHeight = height
-            if (surface != null && surface.isValid && eglDisplay != EGL14.EGL_NO_DISPLAY && eglConfig != null) {
-                val attrs = intArrayOf(EGL14.EGL_NONE)
-                previewEglSurface = EGL14.eglCreateWindowSurface(eglDisplay, eglConfig, surface, attrs, 0)
+            if (isGlInitialized) {
+                attachPreviewSurfaceInternal()
             }
         }
     }
@@ -164,7 +184,10 @@ class GlCameraRenderer(
 
     fun setLut(lut: LutData?) {
         glHandler?.post {
-            uploadLutTexture(lut)
+            pendingLut = lut
+            if (isGlInitialized) {
+                uploadLutTexture(lut)
+            }
         }
     }
 
@@ -175,7 +198,7 @@ class GlCameraRenderer(
                 releaseEncoderEglSurface()
                 encoderWidth = width
                 encoderHeight = height
-                if (surface.isValid && eglDisplay != EGL14.EGL_NO_DISPLAY && eglConfig != null) {
+                if (isGlInitialized && surface.isValid && eglConfig != null) {
                     val attrs = intArrayOf(EGL14.EGL_NONE)
                     encoderEglSurface = EGL14.eglCreateWindowSurface(eglDisplay, eglConfig, surface, attrs, 0)
                 }
@@ -216,28 +239,19 @@ class GlCameraRenderer(
 
     private fun initGl() {
         eglDisplay = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
+        if (eglDisplay == EGL14.EGL_NO_DISPLAY) return
         val version = IntArray(2)
-        EGL14.eglInitialize(eglDisplay, version, 0, version, 1)
+        if (!EGL14.eglInitialize(eglDisplay, version, 0, version, 1)) return
 
-        val attribList = intArrayOf(
-            EGL14.EGL_RED_SIZE, 8,
-            EGL14.EGL_GREEN_SIZE, 8,
-            EGL14.EGL_BLUE_SIZE, 8,
-            EGL14.EGL_ALPHA_SIZE, 8,
-            EGL14.EGL_RENDERABLE_TYPE, EGLExt.EGL_OPENGL_ES3_BIT_KHR,
-            EGL_RECORDABLE_ANDROID, 1,
-            EGL14.EGL_NONE
-        )
-        val configs = arrayOfNulls<EGLConfig>(1)
-        val numConfigs = IntArray(1)
-        EGL14.eglChooseConfig(eglDisplay, attribList, 0, configs, 0, 1, numConfigs, 0)
-        eglConfig = configs[0] ?: return
+        // Dùng EGL_OPENGL_ES2_BIT để tương thích 100% mọi chip Qualcomm/MediaTek trên Xiaomi
+        eglConfig = chooseEglConfig(withRecordable = true) ?: chooseEglConfig(withRecordable = false) ?: return
 
         val contextAttribs = intArrayOf(
             EGL14.EGL_CONTEXT_CLIENT_VERSION, 3,
             EGL14.EGL_NONE
         )
         eglContext = EGL14.eglCreateContext(eglDisplay, eglConfig, EGL14.EGL_NO_CONTEXT, contextAttribs, 0)
+        if (eglContext == EGL14.EGL_NO_CONTEXT) return
 
         val pbufferAttribs = intArrayOf(
             EGL14.EGL_WIDTH, 1,
@@ -245,15 +259,20 @@ class GlCameraRenderer(
             EGL14.EGL_NONE
         )
         dummySurface = EGL14.eglCreatePbufferSurface(eglDisplay, eglConfig, pbufferAttribs, 0)
-        EGL14.eglMakeCurrent(eglDisplay, dummySurface, dummySurface, eglContext)
+        makeCurrentIfNeeded(dummySurface)
 
-        program = buildProgram(VERTEX_SHADER, FRAGMENT_SHADER)
-        uTexMatrixLoc = GLES30.glGetUniformLocation(program, "uTexMatrix")
-        uCropScaleLoc = GLES30.glGetUniformLocation(program, "uCropScale")
-        uCameraTexLoc = GLES30.glGetUniformLocation(program, "uCameraTex")
-        uLutTexLoc = GLES30.glGetUniformLocation(program, "uLutTex")
-        uHasLutLoc = GLES30.glGetUniformLocation(program, "uHasLut")
-        uLutSizeLoc = GLES30.glGetUniformLocation(program, "uLutSize")
+        programPlain = buildProgram(VERTEX_SHADER, FRAGMENT_SHADER_PLAIN)
+        plainTexMatrixLoc = GLES30.glGetUniformLocation(programPlain, "uTexMatrix")
+        plainCropScaleLoc = GLES30.glGetUniformLocation(programPlain, "uCropScale")
+        plainCameraTexLoc = GLES30.glGetUniformLocation(programPlain, "uCameraTex")
+
+        programLut = buildProgram(VERTEX_SHADER, FRAGMENT_SHADER_LUT)
+        lutTexMatrixLoc = GLES30.glGetUniformLocation(programLut, "uTexMatrix")
+        lutCropScaleLoc = GLES30.glGetUniformLocation(programLut, "uCropScale")
+        lutCameraTexLoc = GLES30.glGetUniformLocation(programLut, "uCameraTex")
+        lutTexLoc = GLES30.glGetUniformLocation(programLut, "uLutTex")
+        lutScaleLoc = GLES30.glGetUniformLocation(programLut, "uLutScale")
+        lutOffsetLoc = GLES30.glGetUniformLocation(programLut, "uLutOffset")
 
         val texIds = IntArray(2)
         GLES30.glGenTextures(2, texIds, 0)
@@ -266,8 +285,19 @@ class GlCameraRenderer(
         GLES30.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
         GLES30.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
 
+        // Khởi tạo sẵn identity 3D LUT 2x2x2 để texture luôn hợp lệ trên mọi driver GPU
+        initIdentityLutTexture()
+
+        isGlInitialized = true
+        if (pendingLut != null) {
+            uploadLutTexture(pendingLut)
+        }
+        if (pendingPreviewSurface != null) {
+            attachPreviewSurfaceInternal()
+        }
+
         val st = SurfaceTexture(cameraTexId).apply {
-            setDefaultBufferSize(1920, 1440)
+            setDefaultBufferSize(1440, 1080)
             setOnFrameAvailableListener({ onFrameAvailable() }, glHandler)
         }
         surfaceTexture = st
@@ -275,13 +305,81 @@ class GlCameraRenderer(
         onCameraSurfaceReady(cameraInputSurface!!)
     }
 
+    private fun chooseEglConfig(withRecordable: Boolean): EGLConfig? {
+        val attrs = if (withRecordable) {
+            intArrayOf(
+                EGL14.EGL_RED_SIZE, 8,
+                EGL14.EGL_GREEN_SIZE, 8,
+                EGL14.EGL_BLUE_SIZE, 8,
+                EGL14.EGL_ALPHA_SIZE, 8,
+                EGL14.EGL_RENDERABLE_TYPE, EGL14.EGL_OPENGL_ES2_BIT,
+                EGL_RECORDABLE_ANDROID, 1,
+                EGL14.EGL_NONE
+            )
+        } else {
+            intArrayOf(
+                EGL14.EGL_RED_SIZE, 8,
+                EGL14.EGL_GREEN_SIZE, 8,
+                EGL14.EGL_BLUE_SIZE, 8,
+                EGL14.EGL_ALPHA_SIZE, 8,
+                EGL14.EGL_RENDERABLE_TYPE, EGL14.EGL_OPENGL_ES2_BIT,
+                EGL14.EGL_NONE
+            )
+        }
+        val configs = arrayOfNulls<EGLConfig>(1)
+        val numConfigs = IntArray(1)
+        if (!EGL14.eglChooseConfig(eglDisplay, attrs, 0, configs, 0, 1, numConfigs, 0) || numConfigs[0] <= 0) {
+            return null
+        }
+        return configs[0]
+    }
+
+    private fun attachPreviewSurfaceInternal() {
+        releasePreviewEglSurface()
+        val surface = pendingPreviewSurface ?: return
+        val cfg = eglConfig ?: return
+        if (!surface.isValid) return
+
+        val attrs = intArrayOf(EGL14.EGL_NONE)
+        previewEglSurface = EGL14.eglCreateWindowSurface(eglDisplay, cfg, surface, attrs, 0)
+        if (previewEglSurface != EGL14.EGL_NO_SURFACE) {
+            makeCurrentIfNeeded(previewEglSurface)
+        }
+    }
+
+    private fun initIdentityLutTexture() {
+        val identity = ByteBuffer.allocateDirect(2 * 2 * 2 * 4).order(ByteOrder.nativeOrder())
+        for (b in 0..1) {
+            for (g in 0..1) {
+                for (r in 0..1) {
+                    identity.put((r * 255).toByte())
+                    identity.put((g * 255).toByte())
+                    identity.put((b * 255).toByte())
+                    identity.put(255.toByte())
+                }
+            }
+        }
+        identity.position(0)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_3D, lutTexId)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_3D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_3D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_3D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_3D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_3D, GLES30.GL_TEXTURE_WRAP_R, GLES30.GL_CLAMP_TO_EDGE)
+        GLES30.glTexImage3D(
+            GLES30.GL_TEXTURE_3D, 0, GLES30.GL_RGBA8,
+            2, 2, 2, 0, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, identity
+        )
+    }
+
     private fun uploadLutTexture(lut: LutData?) {
-        if (eglDisplay == EGL14.EGL_NO_DISPLAY) return
-        EGL14.eglMakeCurrent(eglDisplay, dummySurface, dummySurface, eglContext)
+        if (!isGlInitialized) return
         if (lut == null) {
             hasLut = false
-            lutSize = 0f
             return
+        }
+        if (currentEglSurface == EGL14.EGL_NO_SURFACE) {
+            makeCurrentIfNeeded(dummySurface)
         }
         GLES30.glBindTexture(GLES30.GL_TEXTURE_3D, lutTexId)
         GLES30.glTexParameteri(GLES30.GL_TEXTURE_3D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
@@ -290,29 +388,34 @@ class GlCameraRenderer(
         GLES30.glTexParameteri(GLES30.GL_TEXTURE_3D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
         GLES30.glTexParameteri(GLES30.GL_TEXTURE_3D, GLES30.GL_TEXTURE_WRAP_R, GLES30.GL_CLAMP_TO_EDGE)
 
-        lut.rgbaBuffer.position(0)
-        GLES30.glTexImage3D(
-            GLES30.GL_TEXTURE_3D,
-            0,
-            GLES30.GL_RGBA8,
-            lut.size,
-            lut.size,
-            lut.size,
-            0,
-            GLES30.GL_RGBA,
-            GLES30.GL_UNSIGNED_BYTE,
-            lut.rgbaBuffer
-        )
+        synchronized(lut.rgbaBuffer) {
+            lut.rgbaBuffer.position(0)
+            GLES30.glTexImage3D(
+                GLES30.GL_TEXTURE_3D,
+                0,
+                GLES30.GL_RGBA8,
+                lut.size,
+                lut.size,
+                lut.size,
+                0,
+                GLES30.GL_RGBA,
+                GLES30.GL_UNSIGNED_BYTE,
+                lut.rgbaBuffer
+            )
+            lut.rgbaBuffer.position(0)
+        }
+        val sizeF = lut.size.toFloat()
+        lutScale = (sizeF - 1f) / sizeF
+        lutOffset = 0.5f / sizeF
         hasLut = true
-        lutSize = lut.size.toFloat()
     }
 
     private fun onFrameAvailable() {
         val st = surfaceTexture ?: return
-        if (eglDisplay == EGL14.EGL_NO_DISPLAY) return
+        if (!isGlInitialized) return
 
-        val makeCurrentTarget = if (previewEglSurface != EGL14.EGL_NO_SURFACE) previewEglSurface else dummySurface
-        EGL14.eglMakeCurrent(eglDisplay, makeCurrentTarget, makeCurrentTarget, eglContext)
+        val target = if (previewEglSurface != EGL14.EGL_NO_SURFACE) previewEglSurface else dummySurface
+        makeCurrentIfNeeded(target)
         st.updateTexImage()
         st.getTransformMatrix(texMatrix)
 
@@ -322,9 +425,9 @@ class GlCameraRenderer(
             EGL14.eglSwapBuffers(eglDisplay, previewEglSurface)
         }
 
-        // 2. Nếu đang quay phim -> vẽ tiếp ra MediaRecorder Surface (có LUT & đúng tỷ lệ!)
+        // 2. Nếu đang quay phim -> vẽ tiếp ra MediaRecorder Surface
         if (encoderEglSurface != EGL14.EGL_NO_SURFACE && encoderWidth > 0 && encoderHeight > 0) {
-            EGL14.eglMakeCurrent(eglDisplay, encoderEglSurface, encoderEglSurface, eglContext)
+            makeCurrentIfNeeded(encoderEglSurface)
             val encoderAspect = encoderWidth.toFloat() / encoderHeight.toFloat()
             drawQuad(encoderWidth, encoderHeight, encoderAspect)
             EGLExt.eglPresentationTimeANDROID(eglDisplay, encoderEglSurface, st.timestamp)
@@ -334,7 +437,6 @@ class GlCameraRenderer(
 
     private fun drawQuad(viewportW: Int, viewportH: Int, targetRatio: Float) {
         GLES30.glViewport(0, 0, viewportW, viewportH)
-        GLES30.glUseProgram(program)
 
         val scaleX: Float
         val scaleY: Float
@@ -346,19 +448,29 @@ class GlCameraRenderer(
             scaleY = 1f
         }
 
-        GLES30.glUniformMatrix4fv(uTexMatrixLoc, 1, false, texMatrix, 0)
-        GLES30.glUniform2f(uCropScaleLoc, scaleX, scaleY)
-        GLES30.glUniform1i(uHasLutLoc, if (hasLut) 1 else 0)
-        GLES30.glUniform1f(uLutSizeLoc, lutSize)
+        val useLut = hasLut && programLut != 0
+        if (useLut) {
+            GLES30.glUseProgram(programLut)
+            GLES30.glUniformMatrix4fv(lutTexMatrixLoc, 1, false, texMatrix, 0)
+            GLES30.glUniform2f(lutCropScaleLoc, scaleX, scaleY)
+            GLES30.glUniform1f(lutScaleLoc, lutScale)
+            GLES30.glUniform1f(lutOffsetLoc, lutOffset)
 
-        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
-        GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, cameraTexId)
-        GLES30.glUniform1i(uCameraTexLoc, 0)
+            GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+            GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, cameraTexId)
+            GLES30.glUniform1i(lutCameraTexLoc, 0)
 
-        if (hasLut) {
             GLES30.glActiveTexture(GLES30.GL_TEXTURE1)
             GLES30.glBindTexture(GLES30.GL_TEXTURE_3D, lutTexId)
-            GLES30.glUniform1i(uLutTexLoc, 1)
+            GLES30.glUniform1i(lutTexLoc, 1)
+        } else {
+            GLES30.glUseProgram(programPlain)
+            GLES30.glUniformMatrix4fv(plainTexMatrixLoc, 1, false, texMatrix, 0)
+            GLES30.glUniform2f(plainCropScaleLoc, scaleX, scaleY)
+
+            GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+            GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, cameraTexId)
+            GLES30.glUniform1i(plainCameraTexLoc, 0)
         }
 
         val stride = 4 * 4
@@ -376,15 +488,29 @@ class GlCameraRenderer(
         GLES30.glDisableVertexAttribArray(1)
     }
 
+    private fun makeCurrentIfNeeded(surface: EGLSurface) {
+        if (currentEglSurface === surface) return
+        if (EGL14.eglMakeCurrent(eglDisplay, surface, surface, eglContext)) {
+            currentEglSurface = surface
+        }
+    }
+
     private fun buildProgram(vertexSrc: String, fragmentSrc: String): Int {
         val vs = compileShader(GLES30.GL_VERTEX_SHADER, vertexSrc)
         val fs = compileShader(GLES30.GL_FRAGMENT_SHADER, fragmentSrc)
+        if (vs == 0 || fs == 0) return 0
         val prog = GLES30.glCreateProgram()
         GLES30.glAttachShader(prog, vs)
         GLES30.glAttachShader(prog, fs)
         GLES30.glLinkProgram(prog)
+        val linkStatus = IntArray(1)
+        GLES30.glGetProgramiv(prog, GLES30.GL_LINK_STATUS, linkStatus, 0)
         GLES30.glDeleteShader(vs)
         GLES30.glDeleteShader(fs)
+        if (linkStatus[0] == 0) {
+            GLES30.glDeleteProgram(prog)
+            return 0
+        }
         return prog
     }
 
@@ -392,12 +518,20 @@ class GlCameraRenderer(
         val shader = GLES30.glCreateShader(type)
         GLES30.glShaderSource(shader, src)
         GLES30.glCompileShader(shader)
+        val compiled = IntArray(1)
+        GLES30.glGetShaderiv(shader, GLES30.GL_COMPILE_STATUS, compiled, 0)
+        if (compiled[0] == 0) {
+            GLES30.glDeleteShader(shader)
+            return 0
+        }
         return shader
     }
 
     private fun releasePreviewEglSurface() {
         if (previewEglSurface != EGL14.EGL_NO_SURFACE) {
-            EGL14.eglMakeCurrent(eglDisplay, dummySurface, dummySurface, eglContext)
+            if (currentEglSurface === previewEglSurface) {
+                makeCurrentIfNeeded(dummySurface)
+            }
             EGL14.eglDestroySurface(eglDisplay, previewEglSurface)
             previewEglSurface = EGL14.EGL_NO_SURFACE
         }
@@ -405,22 +539,27 @@ class GlCameraRenderer(
 
     private fun releaseEncoderEglSurface() {
         if (encoderEglSurface != EGL14.EGL_NO_SURFACE) {
-            EGL14.eglMakeCurrent(eglDisplay, dummySurface, dummySurface, eglContext)
+            if (currentEglSurface === encoderEglSurface) {
+                makeCurrentIfNeeded(dummySurface)
+            }
             EGL14.eglDestroySurface(eglDisplay, encoderEglSurface)
             encoderEglSurface = EGL14.EGL_NO_SURFACE
         }
     }
 
     private fun releaseGl() {
+        isGlInitialized = false
         releaseEncoderEglSurface()
         releasePreviewEglSurface()
         cameraInputSurface?.release()
         cameraInputSurface = null
         surfaceTexture?.release()
         surfaceTexture = null
+        pendingPreviewSurface = null
 
         if (eglDisplay != EGL14.EGL_NO_DISPLAY) {
             EGL14.eglMakeCurrent(eglDisplay, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT)
+            currentEglSurface = EGL14.EGL_NO_SURFACE
             if (dummySurface != EGL14.EGL_NO_SURFACE) {
                 EGL14.eglDestroySurface(eglDisplay, dummySurface)
                 dummySurface = EGL14.EGL_NO_SURFACE

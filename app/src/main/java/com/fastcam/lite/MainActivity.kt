@@ -47,6 +47,7 @@ class MainActivity : Activity(), CameraController.Listener {
         const val PREFS_NAME = "fastcam_prefs"
         const val KEY_GRID = "grid_enabled"
         const val KEY_ASPECT = "aspect_mode"
+        const val KEY_ACTIVE_LUT = "active_lut_id"
     }
 
     private enum class CaptureMode { PHOTO, VIDEO }
@@ -128,6 +129,7 @@ class MainActivity : Activity(), CameraController.Listener {
         } else {
             AspectMode.RATIO_3_4
         }
+        activeLutId = prefs.getString(KEY_ACTIVE_LUT, LutManager.ID_NONE) ?: LutManager.ID_NONE
 
         lutManager = LutManager(this)
         photoSaver = PhotoSaver(contentResolver)
@@ -138,6 +140,9 @@ class MainActivity : Activity(), CameraController.Listener {
         }
         glRenderer.start()
         glRenderer.setAspectMode(aspectMode)
+        if (activeLutId != LutManager.ID_NONE) {
+            restoreSavedLutAsync()
+        }
 
         // Mở phần cứng camera NGAY LẬP TỨC song song với việc dựng giao diện
         if (hasCameraPermission()) {
@@ -411,6 +416,7 @@ class MainActivity : Activity(), CameraController.Listener {
                             if (activeLutId == item.id) {
                                 activeLutId = LutManager.ID_NONE
                                 activeLutData = null
+                                prefs.edit().putString(KEY_ACTIVE_LUT, LutManager.ID_NONE).apply()
                                 glRenderer.setLut(null)
                             }
                             refreshLutBar()
@@ -443,9 +449,39 @@ class MainActivity : Activity(), CameraController.Listener {
         lutBar.addView(addBtn)
     }
 
+    private fun restoreSavedLutAsync() {
+        val savedId = activeLutId
+        Thread({
+            val item = lutManager.listLuts().firstOrNull { it.id == savedId }
+            val loaded = if (item != null) {
+                try {
+                    lutManager.loadLut(item)
+                } catch (_: Throwable) {
+                    null
+                }
+            } else {
+                null
+            }
+            if (loaded != null) {
+                activeLutData = loaded
+                glRenderer.setLut(loaded)
+            } else {
+                activeLutId = LutManager.ID_NONE
+                activeLutData = null
+                prefs.edit().putString(KEY_ACTIVE_LUT, LutManager.ID_NONE).apply()
+                glRenderer.setLut(null)
+                runOnUiThread {
+                    refreshLutBar()
+                    updateLutIconState()
+                }
+            }
+        }, "LutRestoreBg").start()
+    }
+
     private fun selectLut(item: LutItem) {
         activeLutId = item.id
-        Thread {
+        prefs.edit().putString(KEY_ACTIVE_LUT, item.id).apply()
+        Thread({
             val loaded = try {
                 lutManager.loadLut(item)
             } catch (t: Throwable) {
@@ -460,7 +496,7 @@ class MainActivity : Activity(), CameraController.Listener {
                 refreshLutBar()
                 updateLutIconState()
             }
-        }.start()
+        }, "LutLoadBg").start()
     }
 
     private fun openCubeFilePicker() {
@@ -592,6 +628,10 @@ class MainActivity : Activity(), CameraController.Listener {
     override fun onResume() {
         super.onResume()
         orientationListener?.enable()
+        val surface = surfaceView.holder.surface
+        if (surface != null && surface.isValid && surfaceView.width > 0 && surfaceView.height > 0) {
+            glRenderer.setPreviewSurface(surface, surfaceView.width, surfaceView.height)
+        }
         if (hasCameraPermission()) {
             permissionContainer.visibility = View.GONE
             cameraController.openCamera()

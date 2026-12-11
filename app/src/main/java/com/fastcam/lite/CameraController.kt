@@ -87,8 +87,9 @@ class CameraController(
     private var characteristics: CameraCharacteristics? = null
     private var sensorOrientation = 90
     private var activeArraySize = Rect(0, 0, 4000, 3000)
-    private var previewSize = Size(1920, 1440)
+    private var previewSize = Size(1440, 1080)
     private var captureSize = Size(4000, 3000)
+    private var bestFpsRange: Range<Int>? = null
 
     // Danh sách camera back / front phát hiện được
     private var backMainCameraId: String? = null
@@ -165,6 +166,7 @@ class CameraController(
     }
 
     fun setPreviewSurface(surface: Surface?) {
+        startThread()
         bgHandler?.post {
             previewSurface = surface
             if (surface != null && cameraDevice != null && captureSession == null) {
@@ -364,7 +366,12 @@ class CameraController(
             evRange = chars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE) ?: Range(0, 0)
             currentEv = 0
 
-            // Chọn kích thước ảnh chụp (ưu tiên 4:3 độ phân giải cao nhất) và preview 4:3 mượt (tối đa ~1920px)
+            // Chọn dải FPS mượt (ưu tiên 30..60 hoặc 30..30)
+            bestFpsRange = chooseBestFpsRange(
+                chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
+            )
+
+            // Chọn kích thước ảnh chụp (ưu tiên 4:3 độ phân giải cao nhất) và preview 4:3 mượt (tối đa 1440x1080)
             val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
             if (map != null) {
                 captureSize = chooseBestJpegSize(map.getOutputSizes(ImageFormat.JPEG))
@@ -581,6 +588,7 @@ class CameraController(
     private fun applyCommonPreviewSettings(builder: CaptureRequest.Builder) {
         builder.set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO)
         builder.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, currentEv)
+        bestFpsRange?.let { builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it) }
         if (isVideoRecording) {
             builder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
         }
@@ -827,18 +835,33 @@ class CameraController(
         return pool.maxByOrNull { it.width.toLong() * it.height.toLong() } ?: sizes[0]
     }
 
+    private fun chooseBestFpsRange(ranges: Array<Range<Int>>?): Range<Int>? {
+        if (ranges.isNullOrEmpty()) return null
+        // Ưu tiên dải có max 60fps với min <= 30 (chuyển mượt cả sáng lẫn tối), kế đến 30..30
+        return ranges.firstOrNull { it.upper == 60 && it.lower in 15..30 }
+            ?: ranges.firstOrNull { it.upper == 30 && it.lower == 30 }
+            ?: ranges.filter { it.upper >= 30 }.maxByOrNull { it.upper * 100 + it.lower }
+    }
+
     private fun chooseBestPreviewSize(sizes: Array<Size>?, jpegSize: Size): Size {
-        if (sizes.isNullOrEmpty()) return Size(1920, 1440)
+        if (sizes.isNullOrEmpty()) return Size(1440, 1080)
         val targetRatio = jpegSize.width.toFloat() / jpegSize.height
-        // Giới hạn chiều rộng preview <= 1920px để giữ 60fps siêu mượt, không đốt GPU thừa thãi
+        // Giới hạn tối ưu 1440x1080 (giảm 44% băng thông GPU so với 1920x1440, vẫn sắc nét 1:1 màn hình 1080p)
         val candidates = sizes.filter {
-            it.width <= 1920 && it.height <= 1440 &&
+            it.width <= 1440 && it.height <= 1080 &&
                 abs(it.width.toFloat() / it.height - targetRatio) < 0.05f
         }
         if (candidates.isNotEmpty()) {
             return candidates.maxByOrNull { it.width * it.height }!!
         }
-        return sizes.filter { it.width <= 1920 }
+        val fallback1920 = sizes.filter {
+            it.width <= 1920 && it.height <= 1440 &&
+                abs(it.width.toFloat() / it.height - targetRatio) < 0.05f
+        }
+        if (fallback1920.isNotEmpty()) {
+            return fallback1920.maxByOrNull { it.width * it.height }!!
+        }
+        return sizes.filter { it.width <= 1440 }
             .maxByOrNull { it.width * it.height }
             ?: sizes.minByOrNull { it.width * it.height }!!
     }
