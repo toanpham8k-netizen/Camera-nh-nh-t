@@ -6,8 +6,7 @@ import android.view.SurfaceView
 import kotlin.math.roundToInt
 
 /**
- * SurfaceView tự điều chỉnh tỷ lệ khung hình theo kích thước preview của cảm biến
- * (giữ đúng tỷ lệ 4:3 ở màn hình dọc để hình ảnh không bị kéo giãn).
+ * SurfaceView tự điều chỉnh tỷ lệ khung hình theo tỷ lệ người dùng chọn (3:4 hoặc 1:1).
  */
 class AutoFitSurfaceView @JvmOverloads constructor(
     context: Context,
@@ -15,16 +14,12 @@ class AutoFitSurfaceView @JvmOverloads constructor(
     defStyleAttr: Int = 0
 ) : SurfaceView(context, attrs, defStyleAttr) {
 
-    private var aspectRatio = 3f / 4f // width / height ở chế độ dọc
+    private var aspectRatio = AspectMode.RATIO_3_4.ratioPortrait
 
-    fun setAspectRatio(previewWidth: Int, previewHeight: Int) {
-        if (previewWidth <= 0 || previewHeight <= 0) return
-        // Cảm biến trả về landscape (vd 1920x1440), màn hình portrait sẽ là 1440/1920
-        val w = minOf(previewWidth, previewHeight)
-        val h = maxOf(previewWidth, previewHeight)
-        val newRatio = w.toFloat() / h.toFloat()
-        if (newRatio != aspectRatio) {
-            aspectRatio = newRatio
+    fun setTargetAspectRatio(ratioPortrait: Float) {
+        if (ratioPortrait <= 0f) return
+        if (aspectRatio != ratioPortrait) {
+            aspectRatio = ratioPortrait
             requestLayout()
         }
     }

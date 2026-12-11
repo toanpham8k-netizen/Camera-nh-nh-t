@@ -138,6 +138,16 @@ class CameraController(
      * Gọi sớm nhất có thể (ngay trong onCreate/onResume khi đã có quyền CAMERA)
      * để mở phần cứng camera song song với quá trình khởi tạo SurfaceView.
      */
+    private var isVideoRecording = false
+
+    fun setVideoRecordingMode(recording: Boolean) {
+        bgHandler?.post {
+            if (isVideoRecording == recording) return@post
+            isVideoRecording = recording
+            updateRepeatingPreview()
+        }
+    }
+
     fun openCamera() {
         startThread()
         bgHandler?.post {
@@ -359,7 +369,7 @@ class CameraController(
             if (map != null) {
                 captureSize = chooseBestJpegSize(map.getOutputSizes(ImageFormat.JPEG))
                 previewSize = chooseBestPreviewSize(
-                    map.getOutputSizes(android.view.SurfaceHolder::class.java),
+                    map.getOutputSizes(android.graphics.SurfaceTexture::class.java),
                     captureSize
                 )
             }
@@ -406,9 +416,8 @@ class CameraController(
     }
 
     /**
-     * Xây dựng dải nút chọn ống kính (vd: 0.6x / 1x / 2x).
-     * Ưu tiên dùng logical zoom của camera chính (chuyển siêu mượt không đóng session);
-     * nếu máy Xiaomi tách riêng cameraId góc rộng thì tự phát hiện thêm.
+     * Xây dựng dải nút chọn ống kính (vd: 0.5x / 1x / 2x).
+     * Hỗ trợ cả logical zoom < 1x lẫn ống kính góc siêu rộng physical riêng biệt trên Xiaomi.
      */
     private fun buildLensOptions(currentId: String) {
         if (isFrontFacing) {
@@ -418,20 +427,20 @@ class CameraController(
         }
 
         val options = mutableListOf<LensOption>()
-        if (minZoom < 0.95f) {
-            val wideZoom = (minZoom * 10f).roundToInt() / 10f
-            options.add(LensOption("${wideZoom}x", currentId, minZoom, false))
+        val mainId = backMainCameraId ?: currentId
+
+        if (currentId == mainId && minZoom < 0.95f) {
+            val wideLabel = if (minZoom <= 0.55f) "0.5x" else "${(minZoom * 10f).roundToInt() / 10f}x"
+            options.add(LensOption(wideLabel, mainId, minZoom, false))
         } else {
-            // Tìm camera góc rộng riêng lẻ (focal length nhỏ hơn camera chính) trên một số máy Xiaomi
             val ultrawideId = findSeparateUltrawideCameraId()
             if (ultrawideId != null) {
-                options.add(LensOption("0.6x", ultrawideId, 1.0f, true))
+                options.add(LensOption("0.5x", ultrawideId, 1.0f, true))
             }
         }
 
-        val mainId = backMainCameraId ?: currentId
         options.add(LensOption("1x", mainId, 1.0f, currentId != mainId))
-        if (maxZoom >= 2.0f) {
+        if (maxZoom >= 2.0f || currentId != mainId) {
             options.add(LensOption("2x", mainId, 2.0f, currentId != mainId))
         }
 
@@ -444,20 +453,35 @@ class CameraController(
     private fun findSeparateUltrawideCameraId(): String? {
         val mainId = backMainCameraId ?: return null
         return try {
-            val mainFocal = cameraManager.getCameraCharacteristics(mainId)
+            val mainChars = cameraManager.getCameraCharacteristics(mainId)
+            val mainFocal = mainChars
                 .get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)
                 ?.firstOrNull() ?: return null
 
-            for (id in cameraManager.cameraIdList) {
+            // Kiểm tra cả cameraIdList lẫn physicalCameraIds (Xiaomi thường đặt ống kính 0.5x ở ID 2, 3 hoặc 21)
+            val candidateIds = LinkedHashSet<String>()
+            candidateIds.addAll(cameraManager.cameraIdList)
+            candidateIds.addAll(mainChars.physicalCameraIds)
+            listOf("2", "3", "21").forEach { candidateIds.add(it) }
+
+            var bestWideId: String? = null
+            var smallestFocal = mainFocal * 0.78f
+
+            for (id in candidateIds) {
                 if (id == mainId) continue
-                val c = cameraManager.getCameraCharacteristics(id)
+                val c = try {
+                    cameraManager.getCameraCharacteristics(id)
+                } catch (_: Exception) {
+                    continue
+                }
                 if (c.get(CameraCharacteristics.LENS_FACING) != CameraCharacteristics.LENS_FACING_BACK) continue
                 val focal = c.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull() ?: continue
-                if (focal < mainFocal * 0.75f) {
-                    return id
+                if (focal < smallestFocal) {
+                    smallestFocal = focal
+                    bestWideId = id
                 }
             }
-            null
+            bestWideId
         } catch (_: Exception) {
             null
         }
@@ -557,6 +581,9 @@ class CameraController(
     private fun applyCommonPreviewSettings(builder: CaptureRequest.Builder) {
         builder.set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO)
         builder.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, currentEv)
+        if (isVideoRecording) {
+            builder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
+        }
         applyFlashToRequest(builder, isStillCapture = false)
         applyZoomToRequest(builder)
     }
@@ -565,6 +592,14 @@ class CameraController(
         if (!flashAvailable) {
             builder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
             builder.set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_OFF)
+            return
+        }
+        if (isVideoRecording && !isStillCapture) {
+            builder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+            builder.set(
+                CaptureRequest.FLASH_MODE,
+                if (flashMode == FlashMode.ON) CaptureRequest.FLASH_MODE_TORCH else CaptureRequest.FLASH_MODE_OFF
+            )
             return
         }
         when (flashMode) {

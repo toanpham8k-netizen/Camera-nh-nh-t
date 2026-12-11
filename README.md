@@ -1,31 +1,33 @@
-# FastCam Lite (Camera2 thuần cho Xiaomi)
+# FastCam Lite (Camera2 + OpenGL ES 3.0 thuần cho Xiaomi)
 
-Ứng dụng Camera Android siêu nhẹ, mở tức thì, tối ưu cho điện thoại Xiaomi (Android 10+ / MIUI / HyperOS).
+Ứng dụng Camera Android siêu nhẹ, mở tức thì, **0 thư viện ngoài**, tối ưu cho điện thoại Xiaomi (Android 10+ / MIUI / HyperOS).
 
 ## Triết lý tối ưu
-- **Nhẹ nhất:** 0 thư viện ngoài (không AndroidX, không Jetpack Compose, không Material, không Glide/Coil). Bản release minify bằng R8 chỉ vài trăm KB.
-- **Mở nhanh nhất:** Gọi `openCamera()` trên luồng nền ưu tiên cao ngay trong `onCreate()` song song với quá trình dựng giao diện.
-- **Mượt nhất:** Dùng `SurfaceView` (độ trễ thấp hơn `TextureView`), giới hạn preview tối ưu 60fps, lưu ảnh JPEG + tạo thumbnail hoàn toàn trên luồng nền riêng, không chặn khung hình khi bấm chụp liên tiếp.
+- **Nhẹ nhất:** Không AndroidX, không Jetpack Compose, không Material, không thư viện xử lý ảnh/LUT bên ngoài. Toàn bộ 3D LUT và quay phim được xử lý bằng **OpenGL ES 3.0 thuần**.
+- **Mở nhanh nhất:** Khởi chạy `openCamera()` trên `HandlerThread` ưu tiên cao ngay từ `onCreate()` song song với quá trình dựng giao diện.
+- **Mượt nhất:** Áp dụng 3D LUT `.cube` real-time 60fps bằng phần cứng GPU (`GL_TEXTURE_3D`), vẽ trực tiếp ra cả màn hình xem trước lẫn luồng quay phim `MediaRecorder`.
 
 ## Tính năng
-- Chụp ảnh JPEG độ phân giải cao (4:3 chuẩn cảm biến), hỗ trợ chụp bằng phím **Tăng/Giảm âm lượng**.
-- Đảo camera trước / sau.
-- Flash: **Auto / On / Off**.
-- Chạm lấy nét (**Tap-to-focus**) + vuốt lên/xuống ngay sau khi chạm để chỉnh độ sáng (**EV**).
-- **Zoom mượt** bằng chụm 2 ngón tay + dải nút chuyển nhanh ống kính (**0.6x / 1x / 2x** tự nhận diện theo phần cứng Xiaomi).
-- Thumbnail góc trái dưới xem nhanh ảnh vừa chụp và mở thẳng bằng Thư viện (Gallery) mặc định.
+- **Góc siêu rộng 0.5x + 1x + 2x** (tự nhận diện cả logical zoom `< 1x` lẫn ống kính ultrawide physical riêng trên Xiaomi) + chụm 2 ngón zoom mượt.
+- **Hỗ trợ 3D LUT (`.cube`):**
+  - Bấm biểu tượng bảng màu (góc phải trên) để mở thanh chọn LUT, bấm **+ LUT** để nhập bất kỳ file `.cube` nào từ điện thoại (nhấn giữ vào tên LUT để xóa).
+  - Tích hợp sẵn 2 preset siêu nhẹ (`Film`, `B&W`) để thử ngay.
+  - Áp dụng **real-time** cho cả xem trước, chụp ảnh và **quay phim**.
+- **Chế độ Quay phim (Video):** Chuyển đổi nhanh `ẢNH / VIDEO`, hỗ trợ quay FullHD có LUT & đúng tỷ lệ (`1080x1440` cho `3:4`, `1080x1080` cho `1:1`), hỗ trợ bật đèn pin khi quay và hiển thị bộ đếm thời gian.
+- **Lưới 3x3:** Bật/tắt trực tiếp trên thanh trên cùng, tự động căn khớp theo khung `3:4` hoặc `1:1`.
+- **Điều chỉnh tỷ lệ (`3:4` / `1:1`):** Áp dụng đồng bộ cho khung ngắm, ảnh chụp và video quay.
+- **Các tính năng cơ bản:** Flash (`Auto/On/Off`), chạm lấy nét + vuốt dọc chỉnh EV, đảo camera trước/sau, chụp/quay bằng phím âm lượng, thumbnail mở nhanh bằng Thư viện mặc định.
 
 ## Cách build ra file `.apk`
-### Cách 1: Dùng Android Studio (khuyên dùng nếu build trên máy)
-1. Mở thư mục dự án bằng **Android Studio** (Gradle sẽ tự tải SDK 35 & build tools).
+### Cách 1: Dùng Android Studio
+1. Mở thư mục dự án bằng **Android Studio**.
 2. Chạy lệnh trong Terminal của Android Studio:
    ```bash
    ./gradlew :app:assembleRelease
    ```
-3. File APK siêu nhẹ sẽ nằm tại:
-   `app/build/outputs/apk/release/app-release.apk`
+3. File APK release siêu nhẹ sẽ nằm tại: `app/build/outputs/apk/release/app-release.apk`
 
-### Cách 2: Không cần cài Android Studio (dùng GitHub Actions có sẵn)
-1. Đẩy thư mục này lên một repo GitHub.
+### Cách 2: Không cần cài Android Studio (GitHub Actions)
+1. Đẩy thư mục này lên GitHub.
 2. Vào tab **Actions → Build FastCam APK → Run workflow**.
-3. Tải file `FastCam-release-apk` về và chép sang điện thoại Xiaomi để cài đặt.
+3. Tải artifact `FastCam-release-apk` về cài lên điện thoại Xiaomi.

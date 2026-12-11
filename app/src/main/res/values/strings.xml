@@ -3,4 +3,8 @@
     <string name="app_name">FastCam</string>
     <string name="permission_needed">Cần quyền Camera để chụp ảnh</string>
     <string name="grant_permission">Cấp quyền</string>
+    <string name="mode_photo">ẢNH</string>
+    <string name="mode_video">VIDEO</string>
+    <string name="lut_none">Gốc</string>
+    <string name="lut_add">+ LUT</string>
 </resources>
